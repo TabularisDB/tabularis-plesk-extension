@@ -1,12 +1,17 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -I
 """Fixed lifecycle entry point invoked through the Plesk privileged helper."""
 import os
 from pathlib import Path
 import subprocess
 import sys
 
-if os.geteuid() != 0 or sys.argv[1:] not in (["stop"], ["uninstall"]):
+if os.geteuid() != 0 or sys.argv[1:] not in (["stop"], ["uninstall"], ["configure"]):
     sys.exit("Only root may invoke a supported lifecycle operation")
+if sys.argv[1] == "configure":
+    # No panel-supplied paths, runtime options or environment variables.
+    os.execve("/usr/bin/python3",
+              ["python3", "-I", "/usr/local/psa/admin/plib/modules/tabularis/install.py", "--prepared"],
+              {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root"})
 for service in ("tabularis-gateway", "tabularis-broker"):
     subprocess.run(["/usr/bin/systemctl", "stop", service], check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -20,3 +25,8 @@ if sys.argv[1] == "uninstall":
     subprocess.run(["/usr/bin/systemctl", "daemon-reload"], check=True)
     subprocess.run(["/usr/sbin/sw-cp-serverd", "-t", "-c", "/etc/sw-cp-server/config"], check=True)
     subprocess.run(["/usr/bin/systemctl", "reload", "sw-cp-server"], check=True)
+    # Remove only extension-owned query history. Keep credential recovery journals.
+    history = Path("/var/lib/tabularis-plesk/history")
+    if history.is_dir() and not history.is_symlink():
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            (history / ("entries.sqlite" + suffix)).unlink(missing_ok=True)

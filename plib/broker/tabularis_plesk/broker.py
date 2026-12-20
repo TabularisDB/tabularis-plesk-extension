@@ -21,6 +21,8 @@ from .policy import Denied, verify_grant, workspace_key, same_database, connecti
 from .provisioning import Provisioner
 from .transport import owns_connected_peer
 from .ai import ManagedAI
+from .history import History, scopes
+from .postgresql import PostgreSQLPlugin
 
 
 def atomic_json(path, value, mode=0o600):
@@ -56,6 +58,8 @@ class Supervisor:
         self.workspaces = {}
         self.lock = threading.RLock()
         self.recover()
+        self.history = History(self.state.parent / 'history', config.get('history_days', 30))
+        self.postgresql = PostgreSQLPlugin.load(config.get('postgresql_plugin_dir'), config.get('postgresql_sha256'))
         self.ai = ManagedAI.load(config.get('ai_config_file'))
 
     def recover(self):
@@ -136,7 +140,12 @@ class Supervisor:
                 return {**self.public(workspace), 'created': False}
             if workspace:
                 self.stop(identifier)
-            if len(self.workspaces) >= self.config.get('max_workspaces', 8):
+            capacity = self.config.get('max_workspaces', 8)
+            if len(self.workspaces) >= capacity:
+                # The periodic sweep may not have run since the last session expired.
+                self.reap()
+                verify_grant(envelope, self.key)
+            if len(self.workspaces) >= capacity:
                 raise Denied('Workspace capacity reached; try again later')
             if (self.state.parent / 'journals' / (identifier + '.json')).exists():
                 raise Denied('Previous credential cleanup requires administrator review')
@@ -155,9 +164,12 @@ class Supervisor:
                     workspace['credentials'].append(record)
                     self.journal(workspace)
                     self.credential('provision', database, username, password)
+                    params = connection_params(database, username, password)
+                    if self.postgresql and database['driver'] == 'postgres':
+                        params['driver'] = 'postgresql'
                     connections.append({'external_ref': f"plesk-db-{database['id']}",
                                         'name': database['domain'] + ' / ' + database['name'],
-                                        'params': connection_params(database, username, password)})
+                                        'params': params})
                 workspace['connections'] = Provisioner(workspace['port'], workspace['provisioning'], self.config['public_origin'], workspace['process'], workspace['uid']).reconcile(connections)
                 self.validate_catalogue(grant)
                 if workspace['cancelled'].is_set():
@@ -198,6 +210,7 @@ class Supervisor:
                        'XDG_CONFIG_HOME': str(home / '.config'), 'XDG_DATA_HOME': str(home / '.local/share'),
                        'TABULARIS_WEB_PROXY_SECRET': proxy_secret,
                        'TABULARIS_PROVISIONING_TOKEN': provisioning, 'RUST_LOG': 'warn',
+                       'TABULARIS_DISABLE_PLUGIN_AUTO_INSTALL': '1',
                        'TOKIO_WORKER_THREADS': '4', 'RAYON_NUM_THREADS': '2'}
 
         environment['PYTHONPATH'] = str(Path(__file__).resolve().parents[1])
@@ -214,6 +227,12 @@ class Supervisor:
         try:
             if self.ai is not None:
                 environment.update(self.ai.install(home, grant['databases'], user.pw_uid, user.pw_gid))
+            if self.postgresql and any(db['driver'] == 'postgres' for db in grant['databases']):
+                self.postgresql.install(home, user.pw_uid, user.pw_gid,
+                                        ai_installed='TABULARIS_WEB_AI_CONFIG_FILE' in environment)
+            workspace['history'] = scopes(grant)
+            self.history.restore(home, workspace, user.pw_uid, user.pw_gid,
+                                 ai_installed='TABULARIS_WEB_AI_CONFIG_FILE' in environment)
             process = subprocess.Popen(launch + command, env=environment, cwd=home, stdin=subprocess.DEVNULL,
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                        start_new_session=True)
@@ -307,7 +326,8 @@ class Supervisor:
     def reap(self):
         with self.lock:
             for identifier, workspace in list(self.workspaces.items()):
-                if time.monotonic() - workspace['used'] > self.config.get('idle_seconds', 900):
+                if (workspace['process'].poll() is not None or
+                        time.monotonic() - workspace['used'] > self.config.get('idle_seconds', 900)):
                     self.stop(identifier)
 
 
@@ -328,6 +348,12 @@ class BrokerHandler(socketserver.StreamRequestHandler):
                 response = self.server.supervisor.attest(str(request['workspace']), request['client_port'], request['server_port'])
             elif request.get('action') == 'touch':
                 response = self.server.supervisor.touch(str(request['workspace']), request['grant'])
+            elif request.get('action') == 'history':
+                supervisor = self.server.supervisor
+                with supervisor.lock:
+                    workspace = supervisor.workspaces[request['workspace']]
+                    supervisor.history.apply(workspace, request['change'])
+                response = {'stored': True}
             elif request.get('action') == 'revoke':
                 self.server.supervisor.interrupt(str(request['workspace']))
                 with self.server.supervisor.lock:
@@ -366,6 +392,8 @@ def main():
         while not stopping.is_set():
             server.handle_request()
             supervisor.reap()
+            if time.monotonic() >= supervisor.history.next_expiry:
+                supervisor.history.expire()
         for identifier in list(supervisor.workspaces):
             supervisor.stop(identifier)
 

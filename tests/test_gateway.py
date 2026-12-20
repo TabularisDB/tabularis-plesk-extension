@@ -170,7 +170,9 @@ class GatewaySecurityTests(unittest.IsolatedAsyncioTestCase):
             app.router.add_post('/tabularis/w/{workspace}/{tail:.*}', self.gateway.handle)
             async with TestServer(app) as server:
                 reader, writer = await asyncio.open_connection(server.host, server.port)
+                receipt = self.gateway.terms.receipt('a' * 32)
                 writer.write(('POST /tabularis/w/' + 'a' * 32 + '/query HTTP/1.1\r\n'
+                              f'Cookie: tabularis_terms={receipt}\r\n'
                               'Host: panel.example.test\r\nContent-Length: 2\r\n\r\n{').encode())
                 await writer.drain()
                 try:
@@ -212,6 +214,7 @@ class GatewaySecurityTests(unittest.IsolatedAsyncioTestCase):
             app.router.add_post('/tabularis/w/{workspace}/{tail:.*}', self.gateway.handle)
             async with TestServer(app) as server:
                 async with client.post(server.make_url('/tabularis/w/' + 'a' * 32 + '/query'),
+                                       cookies={'tabularis_terms': self.gateway.terms.receipt('a' * 32)},
                                        data=b'{"query":"SELECT 1"}') as response:
                     self.assertEqual(response.status, 200)
                     self.assertEqual(await response.text(), 'query completed')

@@ -1,0 +1,40 @@
+Tabularis for Plesk · Privacy notice · 0.2.0
+
+Your hosting provider operates this installation. Ask the provider about access,
+retention, backups and your privacy rights before opening sensitive data.
+
+The extension uses your Plesk session, client IP, account and acting identity,
+permissions, subscription and database metadata to authorize requests and isolate
+workspaces. The gateway passes panel cookies to the local Plesk authorization
+service. It does not forward panel credentials to Tabularis Web.
+
+A secure browser session cookie records acknowledgement of these terms for the
+current workspace scope. It contains a keyed digest, not a database password.
+Tabularis Web also uses its own session cookie. Browser downloads and local
+browser data can remain on your device after the workspace closes.
+
+Queries, results and files are processed on the hosting server and configured
+database servers. Uploads are staged temporarily on the host. Workspace files
+and temporary database accounts are removed during successful cleanup. Failed
+cleanup records, including database metadata and generated usernames, are
+retained for recovery. Configuration, server logs, database changes and backups
+can outlive a session. Closing the workspace does not undo a query.
+
+Optional SQL assistance is off by default. If enabled by your administrator,
+using it can send your prompt, SQL and allowed schema context to the configured
+provider. Check the provider and its retention policy before using this feature.
+Do not include secrets or personal data in prompts or public support requests.
+
+Query history across sessions
+The server stores recent SQL to let you reopen queries. SQL can contain personal
+data, passwords and other sensitive literals. Do not put secrets in SQL. Up to
+100 history entries per identity and database scope are retained for 30 days
+by default. The operator can set 0–365 days. Zero disables persistence. SQL
+over 16 KiB, raw error messages and result rows are excluded from this history.
+Execution time, status, database name and affected row count can be stored.
+History is stored locally in a restricted database without application-level
+encryption. Privileged server operators can read it. Use the history controls
+to delete entries or clear a connection. Already open workspaces and backups
+may still contain copies. Ask the hosting provider about its exact retention
+period, legal basis, recipients, privacy contact and applicable complaint process.
+The license acknowledgement is separate from any consent your provider requires.

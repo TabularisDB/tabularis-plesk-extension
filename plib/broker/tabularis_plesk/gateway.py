@@ -1,5 +1,7 @@
 """Unprivileged HTTP/WebSocket bridge. Every request obtains a fresh Plesk grant."""
 import argparse
+from contextlib import asynccontextmanager
+import tempfile
 import asyncio
 import json
 import hashlib
@@ -11,6 +13,8 @@ from urllib.parse import urlsplit
 from aiohttp import ClientError, ClientConnectionError, ClientSession, ClientTimeout, DummyCookieJar, TCPConnector, UnixConnector, WSMsgType, web
 
 from .policy import workspace_key
+from .terms import Terms, COOKIE
+from .history import MUTATIONS, mutation
 
 HOP_HEADERS = {'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
                'te', 'trailer', 'transfer-encoding', 'upgrade', 'content-length'}
@@ -36,8 +40,8 @@ def upstream_headers(request, workspace, origin):
 
 
 class RuntimeConnector(TCPConnector):
-    def __init__(self, attest):
-        super().__init__()
+    def __init__(self, attest, limit):
+        super().__init__(limit=limit)
         self.attest = attest
 
     async def _wrap_create_connection(self, *args, **kwargs):
@@ -54,7 +58,14 @@ class Gateway:
     def __init__(self, config):
         self.config = config
         self.callback_secret = Path(config['callback_key']).read_text().strip()
-        self.limit = asyncio.Semaphore(config.get('max_requests', 64))
+        self.terms = Terms(self.callback_secret)
+        max_http = config.get('max_requests', 64)
+        max_sockets = max(64, config.get('max_workspaces', 8) * 2)
+        self.limit = asyncio.Semaphore(max_http)
+        self.sockets = asyncio.Semaphore(max_sockets)
+        self.connection_limit = max_http + max_sockets
+        self.uploads = asyncio.Semaphore(config.get('max_uploads', 2))
+        self.upload_mib = config.get('upload_mib', 64)
         self.authorizer = None
         self.client = None
         self.bindings = {}
@@ -65,7 +76,7 @@ class Gateway:
         self.authorizer = ClientSession(connector=UnixConnector(path=self.config['auth_socket']),
                                         timeout=ClientTimeout(total=15), cookie_jar=DummyCookieJar())
         self.client = ClientSession(timeout=ClientTimeout(total=None, sock_connect=10, sock_read=300),
-                                    connector=RuntimeConnector(self.attest),
+                                    connector=RuntimeConnector(self.attest, self.connection_limit),
                                     cookie_jar=DummyCookieJar(), auto_decompress=False)
 
     async def cleanup(self, app):
@@ -153,14 +164,20 @@ class Gateway:
             raise
 
     async def handle(self, request):
-        async with self.limit:
+        websocket = request.headers.get('Upgrade', '').lower() == 'websocket'
+        if websocket and self.sockets.locked():
+            raise web.HTTPServiceUnavailable(text='WebSocket capacity reached. Retry shortly.')
+        async with self.sockets if websocket else self.limit:
             identifier = request.match_info.get('workspace')
-            panel_cookies = {key: value for key, value in request.cookies.items() if key != 'tabularis_session'}
+            panel_cookies = {key: value for key, value in request.cookies.items() if key not in ('tabularis_session', COOKIE)}
             binding = hashlib.sha256(json.dumps(panel_cookies, sort_keys=True).encode()).hexdigest()
             try:
                 envelope, authorized = await self.authorize(request)
                 if identifier and identifier != authorized:
                     raise web.HTTPForbidden(text='This workspace does not belong to the current Plesk session.')
+                notice = await self.terms.check(request, authorized)
+                if notice is not None:
+                    return notice
                 workspace = await self.broker({'action': 'acquire', 'grant': envelope})
                 if workspace['id'] != authorized:
                     raise web.HTTPForbidden(text='Workspace identity mismatch')
@@ -184,7 +201,7 @@ class Gateway:
                     path += '?' + request.query_string
                 target = f"http://127.0.0.1:{workspace['port']}" + path
                 headers = upstream_headers(request, workspace, self.config['public_origin'])
-                if request.headers.get('Upgrade', '').lower() == 'websocket':
+                if websocket:
                     return await self.websocket(request, target, headers, authorized)
                 return await self.http(request, target, headers, authorized)
             except web.HTTPException as error:
@@ -195,12 +212,42 @@ class Gateway:
             except (OSError, ValueError, KeyError, ClientError, asyncio.TimeoutError):
                 raise web.HTTPServiceUnavailable(text='Tabularis is temporarily unavailable.') from None
 
+    @asynccontextmanager
+    async def body(self, request, identifier):
+        # Only the two streaming Web endpoints permit bodies above the RPC limit.
+        tail = request.match_info.get('tail')
+        if request.method != 'POST' or tail not in ('api/v1/uploads', 'api/v1/uploads/blobs'):
+            yield await request.read() if request.can_read_body else None
+            return
+        maximum = min(self.upload_mib, 100 if tail.endswith('/blobs') else 512) * 1024 * 1024
+        if request.content_length is not None and request.content_length > maximum:
+            raise web.HTTPRequestEntityTooLarge(max_size=maximum, actual_size=request.content_length)
+        if self.uploads.locked():
+            raise web.HTTPTooManyRequests(text='Upload capacity reached. Retry shortly.', headers={'Retry-After': '5'})
+        async with self.uploads:
+            # Keep memory bounded and withhold the entire body until authorization
+            # is checked again. PrivateTmp isolates the anonymous staging file.
+            with tempfile.TemporaryFile() as staging:
+                size = 0
+                async for chunk in request.content.iter_chunked(256 * 1024):
+                    size += len(chunk)
+                    if size > maximum:
+                        raise web.HTTPRequestEntityTooLarge(max_size=maximum, actual_size=size)
+                    await asyncio.to_thread(staging.write, chunk)
+                await asyncio.to_thread(staging.seek, 0)
+                await self.revalidate(request, identifier)
+                yield staging
+
     async def http(self, request, target, headers, identifier):
         async def relay():
             # The monitor must run during a slow upload as well as the upstream query.
-            data = await request.read() if request.can_read_body else None
-            async with self.client.request(request.method, target, headers=headers, data=data,
-                                           allow_redirects=False) as upstream:
+            history = MUTATIONS.get(request.match_info.get('tail')) if request.method == 'POST' else None
+            forwarded = headers
+            if history:
+                forwarded = {k: v for k, v in headers.items() if k.lower() != 'accept-encoding'}
+                forwarded['Accept-Encoding'] = 'identity'
+            async with self.body(request, identifier) as data, self.client.request(
+                    request.method, target, headers=forwarded, data=data, allow_redirects=False) as upstream:
                 response = web.StreamResponse(status=upstream.status)
                 for key, value in upstream.headers.items():
                     if key.lower() not in HOP_HEADERS:
@@ -208,6 +255,12 @@ class Gateway:
                             raise web.HTTPBadGateway(text='Unsafe runtime cookie scope')
                         response.headers.add(key, value)
                 response.headers['Cache-Control'] = 'no-store'
+                if history and upstream.status == 200:
+                    payload = await upstream.read()
+                    change = mutation(history, json.loads(data), json.loads(payload))
+                    if change and len(json.dumps(change)) <= 180000:
+                        await self.broker({'action': 'history', 'workspace': identifier, 'change': change})
+                    return web.Response(body=payload, headers=response.headers, status=upstream.status)
                 await response.prepare(request)
                 async for chunk in upstream.content.iter_chunked(65536):
                     await response.write(chunk)
@@ -228,6 +281,10 @@ class Gateway:
                     request.transport.close()
                 await monitor
             return await operation
+        except (web.HTTPRequestEntityTooLarge, web.HTTPTooManyRequests) as error:
+            # A rejected body can still be in flight on the panel socket.
+            error.force_close()
+            raise
         finally:
             operation.cancel()
             monitor.cancel()
@@ -273,10 +330,11 @@ def main():
         raise SystemExit('The HTTP gateway must not run as root')
     config = json.loads(Path(args.config).read_text())
     service = Gateway(config)
-    application = web.Application(client_max_size=1024 * 1024)
+    application = web.Application(client_max_size=1024 * 1024, handler_args={'auto_decompress': False})
     application.on_startup.append(service.start)
     application.on_cleanup.append(service.cleanup)
     application.router.add_get('/tabularis/open/{database:[0-9]+}', service.handle)
+    application.router.add_post('/tabularis/open/{database:[0-9]+}', service.handle)
     application.router.add_route('*', '/tabularis/w/{workspace:[a-f0-9]{32}}/{tail:.*}', service.handle)
     path = Path(config['gateway_socket'])
     path.unlink(missing_ok=True)

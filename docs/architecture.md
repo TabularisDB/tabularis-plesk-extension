@@ -13,13 +13,25 @@ The core runtime must require the proxy secret on **every** proxy-mode request, 
 
 The gateway rejects foreign origins, cross-site requests and unsafe requests without the configured origin. Tabularis performs its own CSRF checks. Runtime cookies must use their workspace base path. There are no credentials in launch URLs and no one-use token to leak through a referrer.
 
+## First use
+
+After live Plesk authorization and before acquiring a workspace, the gateway
+shows the installed Apache 2.0 license and privacy notice. A same-origin POST
+sets a Secure, HttpOnly, SameSite=Strict session cookie scoped to `/tabularis/`.
+Its keyed digest covers both documents and the effective workspace identifier.
+Changing the session, catalogue or terms requires another acknowledgement.
+It grants no access by itself. A direct workspace URL without the current
+receipt is denied. The runtime receives only its own session cookie.
+
 ## Revocation and lifecycle
 
 The gateway rechecks established WebSockets and in-progress HTTP requests every two seconds, including slow request-body uploads and queries that have not returned their first response byte. Failed reauthorization immediately closes both relay directions, then tracks bounded broker cleanup independently. Cleanup never delays closing a denied stream. Periodic grant validation does not wait on another workspace’s provisioning lock; revocation signals the process before waiting for serialized database-account cleanup. The bound is two seconds plus the panel callback's maximum 15-second timeout and scheduling delay; a database transaction already committed cannot be undone.
 
 Fresh requests always re-evaluate the source of truth; lifecycle events are not required for correctness. A changed catalogue or identity makes the previous workspace URL invalid. Idle runtimes stop after 15 minutes. Active streams renew activity. A runtime stop terminates its process group, revokes its generated database accounts, removes secret-bearing runtime files and releases the Unix account. Failed SQL-account cleanup is retained in a root-only journal for retry at broker startup. Administrative uninstall retains journals and configuration, while application data remains intact.
 
-There is no persistent query-history promise across sessions: workspace history is deliberately ephemeral. Administrators can configure the concurrent runtime cap (default eight). Each runtime has file-descriptor, process, maximum-file-size and virtual-address-space limits; these are not a substitute for host capacity planning. The gateway has its own systemd memory limit.
+The gateway forwards successful history RPC mutations to the broker over its private socket. The broker derives the scope from the authorized identity (including actor) and complete database record, independent of the session. A change to ownership, endpoint or domain prevents restoration. The broker stores bounded entries in SQLite and writes only the applicable JSON files before starting a new unprivileged process. It never imports a child-controlled home into persistent storage. Open tabs can retain old copies. See [retention](runtime.md#query-history).
+
+Administrators can configure the concurrent runtime cap (default eight). Each runtime has file-descriptor, process, maximum-file-size and virtual-address-space limits; these are not a substitute for host capacity planning. The gateway has its own systemd memory limit.
 
 ## Database credentials
 

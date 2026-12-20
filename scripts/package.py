@@ -15,7 +15,7 @@ def build(destination: Path) -> str:
     manifest = ET.parse(ROOT / "meta.xml").getroot()
     if manifest.findtext("id") != "tabularis" or manifest.findtext("os") != "unix":
         raise ValueError("Invalid extension manifest")
-    files = [ROOT / "meta.xml", ROOT / "LICENSE"]
+    files = [ROOT / "meta.xml", ROOT / "LICENSE", ROOT / "DESCRIPTION.md", ROOT / "CHANGES.md", ROOT / "scripts/install.py"]
     for directory in INCLUDED:
         files.extend(p for p in (ROOT / directory).rglob("*") if p.is_file()
                      and "__pycache__" not in p.parts and p.suffix != ".pyc")
@@ -25,6 +25,10 @@ def build(destination: Path) -> str:
             if path.is_symlink() or path.suffix in (".key", ".pem"):
                 raise ValueError("Unsafe package input")
             name = path.relative_to(ROOT).as_posix()
+            if name == "scripts/install.py":
+                name = "plib/install.py"
+            if name == "LICENSE":
+                name = "plib/LICENSE"
             entry = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
             entry.compress_type = zipfile.ZIP_DEFLATED
             mode = 0o755 if name.startswith("sbin/") else 0o644
@@ -35,6 +39,7 @@ def build(destination: Path) -> str:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=ROOT / "dist/tabularis-0.1.0.zip")
+    version = ET.parse(ROOT / "meta.xml").findtext("version")
+    parser.add_argument("--output", type=Path, default=ROOT / f"dist/tabularis-{version}.zip")
     args = parser.parse_args()
     print(f"{build(args.output)}  {args.output}")

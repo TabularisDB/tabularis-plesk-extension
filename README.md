@@ -16,7 +16,7 @@ A native [Plesk](https://www.plesk.com/) Linux extension for [Tabularis](https:/
 
 The extension resolves database access from Plesk, starts a separate unprivileged Tabularis Web workspace for each session and effective catalogue, and provisions dedicated database accounts without changing application passwords.
 
-> **Evaluation implementation, not a released extension.** The base runtime prerequisites are available in core `main`; optional scoped AI currently requires [core PR #1595](https://github.com/TabularisDB/tabularis/pull/1595), which remains unmerged. Installation requires a pinned Tabularis Web build with managed connections, provisioning, runtime base paths and per-request proxy authentication. See [runtime installation](docs/runtime.md) for the tested revisions and contract.
+> **0.2.0 beta candidate.** See the [catalog checklist and submission draft](docs/catalog.md) and [validation record](docs/validation.md). The [standalone ZIP](docs/runtime.md) installs Web, UI, PostgreSQL and gateway dependencies offline on Ubuntu 24.04 x86-64. The slim ZIP supports operator-managed runtimes. Optional SQL assistance requires a compatible build with [scoped AI support](docs/ai.md).
 
 ## Table of Contents
 
@@ -76,12 +76,12 @@ The [earlier 86-second Plesk overview](assets/videos/plesk-database-workflow.mp4
 
 | Requirement | Value |
 | --- | --- |
-| Plesk | Linux / Obsidian 18.0.59+; tested on 18.0.82.3 |
+| Plesk | Linux / Obsidian 18.0.83 minimum and tested |
 | Validated operating system | Ubuntu 24.04 |
 | Panel PHP | 8.1+ |
-| Python | 3.10+ and `python3-aiohttp` |
+| Python | CPython 3.12 for standalone, 3.10+ with `python3-aiohttp` for slim |
 | Services | systemd and Plesk’s panel web server |
-| Tabularis | Pinned Web binary and frontend assets, owned by root and not writable by other users |
+| Tabularis | Included in standalone, supplied by the administrator for slim |
 | Database servers | Plesk-managed MySQL/MariaDB and local PostgreSQL |
 | Public origin | Exact HTTPS panel origin, including a non-default port |
 | Reverse proxy | Optional; trust only explicit proxy IPs and discard client-supplied forwarding headers |
@@ -89,6 +89,18 @@ The [earlier 86-second Plesk overview](assets/videos/plesk-database-workflow.mp4
 The installer accepts `--binary`, `--sha256`, `--web-root`, `--public-origin` and optional repeated `--trusted-panel-proxy` addresses. It checks the supplied binary and retains existing signing keys. Nothing downloads or executes an arbitrary latest release.
 
 ## Installation
+
+On a supported server using the hostname on HTTPS port 8443, install the [standalone build](docs/build.md) in Plesk or run the following as root.
+
+```sh
+plesk bin extension --install /path/to/tabularis-0.2.0-linux-x86_64.zip
+```
+
+Open a database card in Plesk and choose **Open in Tabularis**. Review the [privacy notice](plib/PRIVACY.txt). Recent SQL persists locally per identity and database for 30 days by default. See [settings](docs/runtime.md) for retention, custom panel URLs and removal.
+
+### Slim package
+
+The following steps describe manual setup for the slim package. On a [prepared host](docs/runtime.md), step 2 also runs step 3. Plan an interruption for active workspaces during upgrades.
 
 1. Build the extension ZIP from the reviewed branch:
 
@@ -100,20 +112,22 @@ The installer accepts `--binary`, `--sha256`, `--web-root`, `--public-origin` an
 
    ```sh
    apt-get install --no-install-recommends python3-aiohttp
-   plesk bin extension --install /path/to/tabularis-0.1.0.zip
+   plesk bin extension --install /path/to/tabularis-0.2.0.zip
    ```
 
-3. Place the verified Tabularis binary and built frontend in a root-owned directory, then run the installer from this repository:
+3. Place the verified Tabularis binary, frontend and PostgreSQL driver in root-owned directories. Run the included installer. Omit both PostgreSQL flags for MySQL-only hosts or builds with the built-in driver.
 
    ```sh
-   python3 scripts/install.py \
+   python3 /usr/local/psa/admin/plib/modules/tabularis/install.py \
      --binary /opt/tabularis/<commit>/tabularis \
      --sha256 <verified-binary-sha256> \
      --web-root /opt/tabularis/<commit>/web-ui \
+     --postgresql-plugin-dir /opt/tabularis/postgresql \
+     --postgresql-sha256 <verified-plugin-binary-sha256> \
      --public-origin https://panel.example.test:8443
    ```
 
-4. In Plesk, open **Databases**, expand a database card and choose **Open in Tabularis**. The native **Tabularis** page provides the same authorized launches in new tabs.
+4. In Plesk, open **Databases**, expand a database card and choose **Open in Tabularis**. Review the license and privacy notice before continuing. The native **Tabularis** page provides the same authorized launches in new tabs.
 
 See [runtime installation and upgrades](docs/runtime.md) for reverse proxies, the provisioning contract, diagnostics and removal. Stopping the broker closes workspaces and revokes their temporary database accounts. Uninstall retains configuration and failed-cleanup journals for operator review; it does not delete application databases or users.
 
@@ -148,7 +162,7 @@ Local MySQL without TLS is supported only on literal loopback addresses. Remote 
 python3 scripts/package.py
 ```
 
-The deterministic package is written to `dist/tabularis-0.1.0.zip`. It includes the native Plesk files and broker/gateway source; the separately pinned Tabularis executable and frontend are supplied by the administrator.
+See [standalone build instructions](docs/build.md) for the complete package. The deterministic slim package is written to `dist/tabularis-0.2.0.zip`. It includes the native Plesk files and broker/gateway source; the separately pinned Tabularis executable and frontend are supplied by the administrator.
 
 ## Development
 
@@ -165,15 +179,17 @@ The security suite covers signed assertions, session isolation, forged headers, 
 
 ## Compatibility and Limitations
 
-Database-only Plesk subusers need internal session permission APIs in addition to the public SDK. The adapter is tested on Plesk 18.0.82 and fails closed if identity or permissions cannot be verified. Other distributions and Plesk versions need validation.
+The default configuration supports eight active workspaces, a 15-minute idle lifetime and two concurrent uploads of up to 64 MiB each. See [capacity and transfer settings](docs/runtime.md#capacity-and-transfers). A signed catalogue currently accepts up to 64 databases per effective scope. Large hosting deployments need capacity testing.
+
+Database-only Plesk subusers need internal session permission APIs in addition to the public SDK. The adapter is tested on Plesk 18.0.83 and fails closed if identity or permissions cannot be verified. Other distributions and Plesk versions need validation.
 
 Plesk 18.0.82 displays custom actions in expanded database cards. Its compact ellipsis contains fixed built-in actions and offers no supported insertion hook. The extension uses Plesk’s ContentInclude hook to add new-tab attributes only to its own launch links because modern cards omit the action’s `newWindow` property. Plesk’s built-in actions are unchanged.
 
-The lab’s bundled license permits one customer and one domain. Real second-tenant transfers, reseller impersonation, additional domains and remote servers need further licensed integration coverage. Workspace history is ephemeral. PostgreSQL objects created by a workspace are retained under an unprivileged NOLOGIN owner during cleanup; ownership is never transferred to an administrator.
+The lab’s bundled license permits one customer and one domain. Real second-tenant transfers, reseller impersonation, additional domains and remote servers need further licensed integration coverage. History is restored on launch. Other workspace files are temporary. PostgreSQL objects created by a workspace are retained under an unprivileged NOLOGIN owner during cleanup; ownership is never transferred to an administrator.
 
 ## Maintainers
 
-[TabularisDB](https://github.com/TabularisDB). Report reproducible problems through the [issue tracker](https://github.com/TabularisDB/tabularis-plesk-extension/issues), without credentials, session cookies or private runtime files.
+[TabularisDB](https://github.com/TabularisDB). See the [support policy](SUPPORT.md) and [private reporting instructions](SECURITY.md). Report reproducible problems through the [issue tracker](https://github.com/TabularisDB/tabularis-plesk-extension/issues), without credentials, session cookies or private runtime files.
 
 ## License
 

@@ -24,6 +24,33 @@ Future runs must check their own license validity. These scripts neither acquire
 nor purchase a license. A fresh trial or development license with additional
 capacity is required to test multiple customers, subscriptions, and resellers.
 
+## Standalone 0.2.0 test
+
+Use the [current validation record](../docs/validation.md) and override the
+older image below before starting a fresh lab. The beta requires 18.0.83.
+
+```sh
+export PLESK_LAB_IMAGE=plesk/plesk@sha256:5546385ec15fa8d3bae517fb3255031adcb53dbf5610ec618075f566c5e0a26a
+bash lab/start.sh
+python3 lab/provision.py
+docker exec -i "${PLESK_LAB_CONTAINER:-tabularis-plesk-lab}" sh -ec 'cat >/root/extension.zip && plesk bin extension --install /root/extension.zip' < dist/tabularis-0.2.0-linux-x86_64.zip
+```
+
+Set the in-container [panel origin](../docs/runtime.md) to the lab HTTPS URL
+(default `https://127.0.0.1:18443`) and reapply with `--prepared`.
+Run the panel and live runtime checks below, then run these tests while the
+synthetic sessions are valid and persistence is enabled.
+
+```sh
+python3 lab/stress.py --requests 180 --parallel 12
+python3 lab/stress.py --requests 480 --parallel 24
+```
+
+The test pins the lab certificate, sends requests only to the loopback panel,
+checks history after login and deletion, and verifies workspace denials.
+Keep the fixture database with ID 1. Three identities in this lab share one
+subscription. Use a larger license for independent customer tests.
+
 ## Start and provision
 
 Requirements: Linux, Docker access, Bash, Python 3, approximately 4 GB available
@@ -131,7 +158,7 @@ Build and install the extension ZIP from the extension implementation branch:
 
 ```sh
 python3 scripts/package.py
-docker exec -i tabularis-plesk-lab sh -c 'cat > /root/tabularis.zip' < dist/tabularis-0.1.0.zip
+docker exec -i tabularis-plesk-lab sh -c 'cat > /root/tabularis.zip' < dist/tabularis-0.2.0.zip
 docker exec tabularis-plesk-lab plesk bin extension --install /root/tabularis.zip
 ```
 
@@ -194,7 +221,20 @@ Python's `aiohttp` dependency installed:
 python3 lab/verify_runtime.py --origin https://panel.example.com
 ```
 
-This opens a permitted subuser workspace, rejects the same URL when used by the
+For a self-signed loopback panel, obtain the fingerprint from the labelled
+container. Pin the certificate without disabling verification in the gateway test.
+
+```sh
+certificate=$(docker exec "${PLESK_LAB_CONTAINER:-tabularis-plesk-lab}" \
+  openssl x509 -in /usr/local/psa/admin/conf/httpsd.pem -noout -fingerprint -sha256 | cut -d= -f2)
+python3 lab/verify_runtime.py --origin "https://127.0.0.1:${PLESK_LAB_PANEL_PORT:-18443}" \
+  --cert-sha256 "$certificate"
+```
+
+The check acknowledges the license for the disposable test subuser, runs
+read-only customer counts against both fixtures, uploads a 1,500,008-byte CSV
+and verifies the returned size. Use the clean lab fixture IDs 1 and 2, and
+configure at least 2 MiB for uploads. It rejects the same workspace URL used by the
 customer, denied subuser or anonymous browser, then revokes the live role. An
 already established WebSocket must close through its own periodic authorization
 check without a subsequent HTTP request triggering reconciliation. HTTP access

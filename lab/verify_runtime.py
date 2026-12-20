@@ -19,10 +19,50 @@ def cookies(label):
     return "; ".join(f"{name}={value}" for name, value in values.items())
 
 
-async def verify_runtime(origin):
-    async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as client:
+async def check_editor(client, base, allowed):
+    headers = allowed.copy()
+    async with client.get(base + 'session', headers=headers) as response:
+        require(response.status == 200, 'Unable to negotiate the Web session.')
+        session = await response.json()
+        headers['x-tabularis-csrf'] = session['csrfToken']
+        if 'tabularis_session' in response.cookies:
+            headers['Cookie'] += '; tabularis_session=' + response.cookies['tabularis_session'].value
+    for database in (1, 2):
+        data = {'connectionId': f'provisioned-plesk-db-{database}'}
+        for command in ('open_saved_connection', 'execute_query'):
+            if command == 'execute_query':
+                data.update(query='SELECT COUNT(*) FROM customers', limit=10, page=1)
+            async with client.post(base + 'rpc/' + command, headers=headers, json=data) as response:
+                result = await response.json()
+                require(response.status == 200 and result.get('ok'),
+                        f'Editor command {command} failed for fixture {database} with HTTP {response.status}.')
+                if command == 'execute_query':
+                    require(int(result['data']['rows'][0][0]) > 0, 'Expected sample customers.')
+    print('PASS editor: both provisioned connections query the sample customers')
+    headers.update({'x-tabularis-file-name': 'example.csv', 'x-tabularis-purpose': 'data-file'})
+    content = b'id,name\n' + b'1,example\n' * 150000
+    async with client.post(base + 'uploads', headers=headers, data=content) as response:
+        require(response.status == 201 and (await response.json())['size'] == len(content),
+                f'File transfer failed with HTTP {response.status}.')
+    print('PASS gateway: uploaded a CSV larger than 1 MiB through the real panel route')
+
+
+async def verify_runtime(origin, *, tls=True):
+    connector = aiohttp.TCPConnector(ssl=tls)
+    async with aiohttp.ClientSession(connector=connector, cookie_jar=aiohttp.DummyCookieJar()) as client:
+        launch = origin + "/tabularis/open/1"
+        allowed = {"Cookie": cookies("subuser"), "Origin": origin}
+        async with client.get(launch, headers=allowed, allow_redirects=False) as response:
+            require(response.status == 200 and "End-user license" in await response.text(),
+                    "The first launch did not present the license.")
+        async with client.post(launch, headers=allowed, data={"accept": "yes"}, allow_redirects=False) as response:
+            require(response.status == 303 and "tabularis_terms" in response.cookies,
+                    "The gateway did not acknowledge the license.")
+            allowed["Cookie"] += "; tabularis_terms=" + response.cookies["tabularis_terms"].value
+        print("PASS first launch: license and privacy notice before workspace creation")
+
         async def request(path, label=None):
-            headers = {"Cookie": cookies(label)} if label else {}
+            headers = allowed if label == "subuser" else ({"Cookie": cookies(label)} if label else {})
             async with client.get(origin + path, headers=headers, allow_redirects=False) as response:
                 await response.read()
                 return response.status, response.headers.get("Location")
@@ -38,7 +78,8 @@ async def verify_runtime(origin):
         require((await request("/tabularis/open/1", "denied"))[0] == 403, "The denied subuser opened a runtime.")
         print("PASS gateway: allowed subuser opens runtime; customer/denied/anonymous cannot reuse its URL")
 
-        websocket = await client.ws_connect(origin + prefix + "api/v1/events", headers={"Cookie": cookies("subuser"), "Origin": origin})
+        await check_editor(client, origin + prefix + 'api/v1/', allowed)
+        websocket = await client.ws_connect(origin + prefix + "api/v1/events", headers=allowed)
         try:
             started = time.monotonic()
             plesk(["role", "--update", "LabDatabaseUser", "-owner", "tabularis-lab", "-databasesManagement", "false"])
@@ -62,12 +103,18 @@ async def verify_runtime(origin):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--origin", required=True, help="Public HTTPS panel origin with a valid certificate")
+    parser.add_argument("--cert-sha256", help="Pin the SHA-256 fingerprint of the self-signed lab certificate")
     arguments = parser.parse_args()
     url = urlsplit(arguments.origin)
     require(url.scheme == "https" and url.hostname and not url.username and not url.password
             and not url.query and not url.fragment and url.path in ("", "/"), "Use an HTTPS origin without a path or credentials.")
     assert_lab()
-    asyncio.run(verify_runtime(arguments.origin.rstrip("/")))
+    tls = True
+    if arguments.cert_sha256 is not None:
+        digest = arguments.cert_sha256.replace(":", "")
+        require(re.fullmatch(r"[a-fA-F0-9]{64}", digest), "Invalid certificate fingerprint.")
+        tls = aiohttp.Fingerprint(bytes.fromhex(digest))
+    asyncio.run(verify_runtime(arguments.origin.rstrip("/"), tls=tls))
 
 
 if __name__ == "__main__":

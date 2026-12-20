@@ -4,19 +4,126 @@ SQL assistance is optional and disabled on new installations. With a compatible
 core build, an administrator can supply `--ai-config-file` for a protected provider
 and explicit database/schema allowlist. See [AI configuration and rotation](ai.md).
 
-Install the ZIP first, then provide a locally built, pinned Tabularis Web binary and built frontend assets. This extension does not download or execute an arbitrary latest release. Required core changes are tracked in [#1273](https://github.com/TabularisDB/tabularis/issues/1273), [#1274](https://github.com/TabularisDB/tabularis/issues/1274) and [#1572](https://github.com/TabularisDB/tabularis/issues/1572). The evaluation lab records exact tested commit SHAs.
+## Standalone installation
 
-On the Plesk host as root:
+Install the [complete ZIP](build.md) using the Plesk extension manager on
+Plesk 18.0.83, Ubuntu 24.04 x86-64, systemd and CPython 3.12. The post-install
+helper validates the bundled files, configures the services and waits for the
+gateway. No separate Tabularis, driver, Python packages or outbound download
+is required on the host. Verify the archive using a trusted distribution
+channel before installing. The embedded manifest only checks file integrity.
+
+The default origin is the host FQDN on HTTPS port 8443. For an alias, reverse
+proxy or nonstandard port, update `public_origin` and `trusted_panel_proxies`
+in the root-only `/etc/tabularis-plesk/config.json` and run the following.
+An existing `setup.json` takes precedence and selects operator-managed inputs.
+Keep it only if that is intentional.
 
 ```sh
-apt-get install --no-install-recommends python3-aiohttp
-# Put the verified binary and frontend under a root-owned, immutable-to-other-users directory.
-python3 scripts/install.py \
-  --binary /opt/tabularis/<commit>/tabularis \
-  --sha256 <verified-binary-sha256> \
-  --web-root /opt/tabularis/<commit>/web \
-  --public-origin https://panel.example.test:8443
+python3 -I /usr/local/psa/admin/plib/modules/tabularis/install.py --prepared
+systemctl is-active tabularis-broker tabularis-gateway
 ```
+
+Reconfiguration and upgrades close active workspaces. Standalone upgrades
+replace bundled files and preserve origin, proxy list, capacity and retention.
+
+## Query history
+
+Set `history_days` in the active configuration above and reapply it. The
+default is 30 days, with an allowed range of 0–365. Zero clears persisted
+entries at startup and disables subsequent storage. The broker excludes
+expired entries on restore and sweeps them at startup and hourly while running.
+The root-only directory `/var/lib/tabularis-plesk/history` contains
+`entries.sqlite` with at most 100 records per identity and database scope.
+History can contain sensitive SQL literals. It is not encrypted by the app.
+SQL over 16 KiB, raw errors and results are excluded. Deletion or clearing
+affects subsequent launches. Already open workspaces are not synchronized.
+Uninstall deletes this database. Operators manage any additional backups.
+Saved queries, notebooks and other workspace state remain temporary.
+
+## Slim package and prepared upgrades
+
+On Linux with systemd, install Python 3.10+ and the distribution's aiohttp package.
+Stage the verified Web executable and UI tree under a versioned root-owned path.
+All parents and files must be protected against group and other writes. The Web
+process needs read and execute access. Check the checksums against trusted build
+outputs. Do not copy a checksum from an unverified download.
+
+For modern Web builds with PostgreSQL databases, also stage the reviewed
+[PostgreSQL plugin](https://github.com/TabularisDB/tabularis-postgresql-plugin).
+The directory must contain the original `.tabularium` and Linux executable
+`postgresql-plugin`. The current minimum is 1.0.0-rc.16. Supply the executable's
+SHA-256, not the archive checksum. The broker verifies the driver identity, version,
+permissions and binary digest, then copies the two files into each new PostgreSQL
+workspace before launch. The child disables automatic plugin installation.
+The signed panel catalogue continues to use `postgres`. Only provisioning uses
+`postgresql` when this driver is configured. Without a driver on a plugin-only
+build, a mixed catalogue fails as a whole. MySQL-only installations and older
+builds with the built-in PostgreSQL driver can omit both plugin settings.
+
+For automatic setup, create `/etc/tabularis-plesk` owned by root with mode
+0755. Before installing the extension, place a root-owned, mode 0600
+`setup.json` there. Replace the illustrative paths, digests and panel origin.
+
+```json
+{
+  "binary": "/opt/tabularis/version/tabularis",
+  "sha256": "<verified Web binary SHA-256>",
+  "web_root": "/opt/tabularis/version/web",
+  "public_origin": "https://panel.example.test:8443",
+  "postgresql_plugin_dir": "/opt/tabularis/postgresql",
+  "postgresql_sha256": "<verified driver binary SHA-256>",
+  "max_workspaces": 8,
+  "idle_seconds": 900,
+  "history_days": 30,
+  "upload_mib": 64,
+  "max_uploads": 2,
+  "trusted_panel_proxies": []
+}
+```
+
+Install the ZIP through Plesk. The post-install script invokes a fixed privileged
+helper when the file is present. If setup is absent on a configured upgrade,
+the helper reuses the saved runtime, limits and proxy list. Existing AI settings
+and plugin pins are retained. The installer restarts the services, ending live
+workspaces. Schedule upgrades accordingly. A fresh install without setup waits
+for manual configuration. To apply changes after installation, run as root:
+
+```sh
+python3 -I /usr/local/psa/admin/plib/modules/tabularis/install.py --prepared
+systemctl is-active tabularis-broker tabularis-gateway
+```
+
+Alternatively use the [manual installer flags](../README.md#installation).
+Resupply trusted proxies on manual runs. Keep any prepared configuration in
+sync, since it is read again on the next upgrade. Keep a protected copy of the
+previous runtime, driver, configuration and working ZIP. To roll back, restore
+the compatible set together and check both services and a fresh Plesk login.
+
+## Capacity and transfers
+
+| Installer option | Default | Accepted values |
+| --- | --- | --- |
+| `--max-workspaces` | 8 | 1–256 |
+| `--idle-seconds` | 900 | 60–86400 |
+| `--upload-mib` | 64 | 1–512 |
+| `--max-uploads` | 2 | 1–8 |
+
+Each workspace consumes a process, Unix identity and scoped database accounts.
+The installer ceiling is not a measured concurrency guarantee. Test CPU, memory,
+database connections and panel authorization throughput on the target server.
+A live WebSocket keeps its session active. Separate WebSocket and HTTP pools
+keep idle event streams from exhausting all 64 ordinary request slots.
+
+Only POST requests to `/api/v1/uploads` and `/api/v1/uploads/blobs` within the
+workspace use the higher transfer limit. BLOBs are capped at 100 MiB. RPC and
+WebSocket messages remain limited to 1 MiB. The gateway stages files in its
+private temporary directory, monitors authorization and checks again before
+forwarding. Allow at least `upload_mib × max_uploads` MiB for staging, plus space
+for runtime transfers. HTTP 413 indicates a size limit and 429 means all upload
+slots are busy. Check outer proxy limits too. Uploading a file does not run SQL.
+
+## Panel origin and services
 
 Use the exact browser origin, including a non-default port. If the panel is behind a reverse proxy, configure Plesk `panel.ini` `realIpFrom` narrowly and pass the matching exact proxy IP using `--trusted-panel-proxy`. That proxy must discard client-supplied forwarding headers and set a single authenticated source IP. The default trusts no forwarded IP. The gateway map and private callback preserve the same effective client IP that Plesk used at login. The HTTPS certificate remains the panel's certificate. The installer checks ownership, the binary hash, required CLI flags, frontend presence and Python dependencies before configuring its own services. It preserves existing signing keys and retains the previous configuration when settings change. Existing extension data is not overwritten by a ZIP upgrade. Restarting the broker closes active workspaces and revokes their temporary database accounts; users can reopen them from Plesk.
 
@@ -49,4 +156,4 @@ Use `systemctl status tabularis-broker tabularis-gateway` for service status. Ac
 
 `/etc/tabularis-plesk/config.json`, signing keys and `/var/lib/tabularis-plesk/journals` require protected backups if recovery is needed. Workspaces themselves are ephemeral. On a failed cleanup, inspect the generated username in the root-only journal and use the installed credential helper's `revoke` operation to retry; do not delete application users or database objects.
 
-Uninstalling the Plesk extension stops extension-owned processes and removes only its own service units and panel route files. Configuration and failed-cleanup journals remain for explicit operator review. Never remove the shared Plesk panel configuration or the PostgreSQL HBA file as a cleanup shortcut.
+Uninstalling the Plesk extension stops extension-owned processes and removes its service units, query history and panel route files. Configuration and failed-cleanup journals remain for explicit operator review. Never remove the shared Plesk panel configuration or the PostgreSQL HBA file as a cleanup shortcut.
